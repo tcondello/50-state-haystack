@@ -7,7 +7,21 @@ Pinecone scale demo: a 50-document state-facts retrieval dataset (250 traceable 
 - Python 3.12
 - [uv](https://docs.astral.sh/uv/) — package and project manager
 - [python-dotenv](https://github.com/theskumar/python-dotenv) — loads `.env` into environment
-- [pinecone](https://docs.pinecone.io/) — vector database for retrieval
+- [pinecone](https://docs.pinecone.io/) — vector database; uses **integrated inference** (server-side embedding with `multilingual-e5-large`)
+- [anthropic](https://docs.claude.com/) — Claude (`claude-opus-4-8`) answers the demo queries in both tests
+
+## Evals
+
+| Script | What it does | Keys |
+|--------|--------------|------|
+| `analyze_dataset.py` | Dataset stats; Claude `count_tokens` for accurate token counts (not tiktoken) | optional ANTHROPIC |
+| `context_stuffing.py` | All 50 docs in one context window; 5 queries; graded | ANTHROPIC |
+| `pinecone_retrieval.py` | Chunk → integrated-inference index → retrieve top-K → 5 queries; graded | PINECONE + ANTHROPIC |
+| `common.py` | Shared: doc loading, chunking, the 5 queries + ground truth, `ask_states`, grader | — |
+
+Grading is deterministic: queries force a `{"states":[...]}` structured output, scored
+(P/R/F1 + exact-order for ranked queries) against `ANSWER_KEY.md`. Same model in both
+tests — only the context differs. Results land in `results/*.json` (gitignored).
 
 ## Environment Setup
 

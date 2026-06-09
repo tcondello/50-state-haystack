@@ -23,11 +23,33 @@ cp .env.example .env
 # Edit .env and add your PINECONE_API_KEY
 ```
 
-## Usage
+## Evals
+
+Three scripts, run in this order. All grading is deterministic: each query forces
+Claude into a `{"states": [...]}` JSON answer, then scores it (precision/recall/F1,
+plus exact-order for the ranked queries) against the verified ground truth in
+`ANSWER_KEY.md`. The same Claude model (`claude-opus-4-8`) answers in both tests —
+only the *context* differs.
 
 ```bash
-uv run main.py
+uv run analyze_dataset.py      # 1. size, words, and accurate Claude token counts
+uv run context_stuffing.py     # 2. all 50 docs in one context window, 5 queries  [needs ANTHROPIC_API_KEY]
+uv run pinecone_retrieval.py   # 3. same 5 queries via Pinecone integrated inference [needs both keys]
+uv run main.py                 # runs all three in order
 ```
+
+- **`analyze_dataset.py`** — local stats always; if `ANTHROPIC_API_KEY` is set, also
+  reports per-doc and full-corpus token counts via Claude's `count_tokens` (not
+  tiktoken). The corpus token total is what context-stuffing costs on every query.
+- **`context_stuffing.py`** — the baseline. Stuffs the whole corpus into a cached
+  system prompt and asks all 5 queries against it. Reports accuracy + token cost.
+- **`pinecone_retrieval.py`** — chunks each doc by `##` section (~300 chunks),
+  upserts into a Pinecone index with **integrated inference** (`multilingual-e5-large`
+  embeds server-side), then answers each query from the top-K retrieved passages.
+  Ingestion is resumable (idempotent upserts, skips if already populated) and shows
+  live progress. `--top-k`, `--reingest`, and `--index` flags available.
+
+Results are written to `results/*.json` (gitignored).
 
 ## The Dataset
 
