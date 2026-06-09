@@ -111,6 +111,8 @@ class Query:
     question: str
     kind: str            # "set" (order-independent) | "ranked" (order matters)
     expected: list[str]  # ground-truth states (ordered for "ranked")
+    section: str         # the doc section whose chunk carries this needle —
+                         # used by the metadata-filter retrieval mode
 
 
 QUERIES: list[Query] = [
@@ -124,6 +126,7 @@ QUERIES: list[Query] = [
             "Virginia", "New York", "North Carolina", "Rhode Island", "Vermont",
             "Kentucky", "Tennessee",
         ],
+        section="Overview",   # admission date lives in the intro
     ),
     Query(
         id="Q2",
@@ -138,6 +141,7 @@ QUERIES: list[Query] = [
             "Pennsylvania", "South Dakota", "Texas", "Vermont", "Virginia",
             "Washington", "Wisconsin",
         ],
+        section="Overview",   # capital vs. largest city lives in the intro
     ),
     Query(
         id="Q3",
@@ -147,6 +151,7 @@ QUERIES: list[Query] = [
             "Illinois", "Indiana", "Kentucky", "North Carolina", "Ohio",
             "Virginia", "West Virginia",
         ],
+        section="State Symbols",   # state bird lives here
     ),
     Query(
         id="Q4",
@@ -156,6 +161,7 @@ QUERIES: list[Query] = [
         ),
         kind="ranked",
         expected=["Florida", "Delaware", "Louisiana", "Mississippi", "Rhode Island"],
+        section="Geography",   # highest point lives here
     ),
     Query(
         id="Q5",
@@ -168,6 +174,7 @@ QUERIES: list[Query] = [
             "Montana", "Washington", "Idaho", "Wyoming", "Utah", "Oklahoma",
             "New Mexico", "Arizona", "Alaska", "Hawaii",
         ],
+        section="Overview",   # admission order/date lives in the intro
     ),
 ]
 
@@ -273,10 +280,19 @@ def get_anthropic():
     return anthropic.Anthropic()
 
 
-def ask_states(client, context: str, question: str) -> tuple[list[str], dict]:
+def ask_states(client, context: str, question: str, cache: bool = True) -> tuple[list[str], dict]:
     """Ask Claude the question against `context`, forcing a {"states":[...]}
     JSON answer. Streams (so large thinking + answer never hits an HTTP
-    timeout). Returns (states, usage) where usage is a token-count dict."""
+    timeout). Returns (states, usage) where usage is a token-count dict.
+
+    `cache=True` marks the context for prompt caching — correct when the SAME
+    context is reused across queries (context stuffing). Set `cache=False` when
+    the context is unique per query (retrieved passages), where caching would
+    only add a wasted cache-write charge with no read to amortize it.
+    """
+    sys_block = {"type": "text", "text": context}
+    if cache:
+        sys_block["cache_control"] = {"type": "ephemeral"}
     with client.messages.stream(
         model=MODEL,
         max_tokens=16000,
@@ -285,7 +301,7 @@ def ask_states(client, context: str, question: str) -> tuple[list[str], dict]:
             "effort": "high",
             "format": {"type": "json_schema", "schema": STATES_SCHEMA},
         },
-        system=[{"type": "text", "text": context, "cache_control": {"type": "ephemeral"}}],
+        system=[sys_block],
         messages=[{"role": "user", "content": question}],
     ) as stream:
         msg = stream.get_final_message()
@@ -306,6 +322,44 @@ def ask_states(client, context: str, question: str) -> tuple[list[str], dict]:
 # --------------------------------------------------------------------------- #
 # Reporting
 # --------------------------------------------------------------------------- #
+# Opus 4.8 pricing, $/1M tokens
+PRICE_IN, PRICE_OUT, PRICE_CACHE_READ, PRICE_CACHE_WRITE = 5.0, 25.0, 0.50, 6.25
+
+
+def summarize_usage(usages: list[dict]) -> dict:
+    """Aggregate per-query usage into honest totals.
+
+    `input_tokens` from the API is only the UNCACHED remainder — the bulk of a
+    cached/cache-written prompt lives in cache_read / cache_creation. The fair
+    'how much context did the model read' metric is the sum of all three.
+    Billed cost applies the per-tier multipliers.
+    """
+    inp = sum(u["input_tokens"] for u in usages)
+    read = sum(u["cache_read_input_tokens"] for u in usages)
+    write = sum(u["cache_creation_input_tokens"] for u in usages)
+    out = sum(u["output_tokens"] for u in usages)
+    prompt_total = inp + read + write
+    cost = (inp * PRICE_IN + read * PRICE_CACHE_READ + write * PRICE_CACHE_WRITE
+            + out * PRICE_OUT) / 1e6
+    n = len(usages) or 1
+    return {
+        "queries": len(usages),
+        "input_tokens": inp, "cache_read": read, "cache_creation": write,
+        "output_tokens": out, "prompt_tokens_total": prompt_total,
+        "prompt_tokens_per_query": round(prompt_total / n),
+        "billed_cost_usd": round(cost, 4),
+    }
+
+
+def print_usage(u: dict, note: str = "") -> None:
+    n = u["queries"]
+    print(f"\n  Context read by the model: {u['prompt_tokens_total']:,} tokens over "
+          f"{n} queries  (~{u['prompt_tokens_per_query']:,}/query)")
+    print(f"    breakdown: uncached {u['input_tokens']:,} | cache-read {u['cache_read']:,} "
+          f"| cache-write {u['cache_creation']:,} | output {u['output_tokens']:,}")
+    print(f"  Billed cost ({n} queries):   ${u['billed_cost_usd']:.4f}" + (f"   {note}" if note else ""))
+
+
 def print_scorecard(title: str, grades: list[Grade]) -> dict:
     print(f"\n{'=' * 64}\n{title}\n{'=' * 64}")
     for g in grades:

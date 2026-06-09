@@ -36,14 +36,15 @@ from common import (
     grade,
     load_docs,
     print_scorecard,
+    print_usage,
     save_results,
+    summarize_usage,
 )
 
 NAMESPACE = "states"
 EMBED_MODEL = "multilingual-e5-large"
 TEXT_FIELD = "chunk_text"          # the field Pinecone embeds (the fieldMap)
 UPSERT_BATCH = 50
-PRICE_IN, PRICE_OUT = 5.0, 25.0    # Opus 4.8 $/1M
 
 
 def get_pinecone():
@@ -105,7 +106,7 @@ def ingest(index, chunks, reingest: bool) -> None:
             }
             for c in batch
         ]
-        index.upsert_records(NAMESPACE, records)
+        index.upsert_records(records=records, namespace=NAMESPACE)
         done = min(start + UPSERT_BATCH, len(chunks))
         elapsed = time.monotonic() - t0
         print(f"  {done:>3}/{len(chunks)} upserted  ({done / len(chunks) * 100:4.0f}%, "
@@ -127,8 +128,16 @@ def _hit_fields(hit) -> dict:
         return getattr(hit, "fields", {})
 
 
-def retrieve(index, question: str, top_k: int) -> list[dict]:
-    res = index.search(namespace=NAMESPACE, query={"top_k": top_k, "inputs": {"text": question}})
+def retrieve(index, question: str, top_k: int, section: str | None = None) -> list[dict]:
+    # When `section` is given, filter to the one section that carries this
+    # needle (e.g. state bird -> "State Symbols"), so we retrieve ~1 chunk per
+    # state instead of hoping top-K covers all 50. This is the HANDOVER's
+    # metadata-filter thesis, using section as the (reliable) stand-in for the
+    # source YAML's needle_type.
+    kwargs = {"namespace": NAMESPACE, "top_k": top_k, "inputs": {"text": question}}
+    if section:
+        kwargs["filter"] = {"section": {"$eq": section}}
+    res = index.search(**kwargs)
     hits = res.result.hits
     out = []
     for h in hits:
@@ -149,6 +158,9 @@ def main() -> None:
     ap.add_argument("--top-k", type=int, default=55,
                     help="passages to retrieve per query (default 55; >50 so "
                          "aggregate questions can pull ~1 chunk per state)")
+    ap.add_argument("--filter-by-section", action="store_true",
+                    help="metadata-filter each query to the section carrying its "
+                         "needle (1 chunk per state) — the HANDOVER's intended approach")
     ap.add_argument("--reingest", action="store_true")
     ap.add_argument("--index", default=os.getenv("PINECONE_INDEX", "state-facts-haystack"))
     args = ap.parse_args()
@@ -164,17 +176,22 @@ def main() -> None:
     index = ensure_index(pc, args.index)
     ingest(index, chunks, args.reingest)
 
-    grades, per_q, total_in, total_out = [], [], 0, 0
+    mode = "section-filtered" if args.filter_by_section else "semantic top-k"
+    print(f"Retrieval mode: {mode}\n")
+
+    grades, per_q, usages = [], [], []
     for q in QUERIES:
-        hits = retrieve(index, q.question, args.top_k)
+        section = q.section if args.filter_by_section else None
+        hits = retrieve(index, q.question, args.top_k, section=section)
         states_retrieved = len({h["state"] for h in hits})
         print(f"  {q.id}: retrieved {len(hits)} passages across {states_retrieved} states ...",
               flush=True)
-        states, usage = ask_states(client, build_context(hits), q.question)
+        # cache=False: each query's retrieved context is unique, so caching
+        # would only add a wasted cache-write with nothing to read it back.
+        states, usage = ask_states(client, build_context(hits), q.question, cache=False)
         g = grade(q, states)
         grades.append(g)
-        total_in += usage["input_tokens"]
-        total_out += usage["output_tokens"]
+        usages.append(usage)
         per_q.append({"qid": q.id, "predicted": states, "f1": g.f1, "correct": g.correct,
                       "retrieved_passages": len(hits), "states_covered": states_retrieved,
                       "usage": usage})
@@ -182,16 +199,13 @@ def main() -> None:
     summary = print_scorecard(
         f"PINECONE RETRIEVAL  ({MODEL}, integrated {EMBED_MODEL}, top_k={args.top_k})", grades)
 
-    cost = (total_in * PRICE_IN + total_out * PRICE_OUT) / 1e6
-    print(f"\n  Tokens over 5 queries:  input {total_in:,} | output {total_out:,}")
-    print(f"  Est. cost (5 queries):  ${cost:.4f}")
-    print(f"  (vs context stuffing, which re-reads all ~60K corpus tokens every query)")
+    u = summarize_usage(usages)
+    print_usage(u, note=f"(only top-{args.top_k} passages per query — vs stuffing's full corpus)")
 
     save_results("pinecone_retrieval", {
         "approach": "pinecone_retrieval", "model": MODEL, "embed_model": EMBED_MODEL,
         "index": args.index, "top_k": args.top_k, "chunks": len(chunks),
-        "summary": summary, "input_tokens": total_in, "output_tokens": total_out,
-        "est_cost_usd": round(cost, 4), "queries": per_q,
+        "summary": summary, "usage": u, "queries": per_q,
     })
 
 
